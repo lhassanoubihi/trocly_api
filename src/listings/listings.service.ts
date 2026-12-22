@@ -471,6 +471,10 @@ export class ListingsService implements OnModuleInit {
       minValue?: number;
       maxValue?: number;
       search?: string;
+      gender?: string;
+      size?: string;
+      campusOnly?: boolean;
+      recent24hOnly?: boolean;
       status?: ListingStatus;
       viewerId?: string;
     },
@@ -523,6 +527,44 @@ export class ListingsService implements OnModuleInit {
         `(to_tsvector('french', COALESCE(l.title, '') || ' ' || COALESCE(l.description, '')) @@ plainto_tsquery('french', :rawSearch) OR l.title ILIKE :escapedSearch OR l.title_ar ILIKE :escapedSearch)`,
         { rawSearch: cleanSearch, escapedSearch: escaped },
       );
+    }
+
+    if (filters?.gender) {
+      const gender = filters.gender.trim().toLowerCase();
+      if (gender) {
+        // Mirrors the mobile client's former local filtering: exact gender,
+        // unisexe listings match any gender filter, and listings without a
+        // gender attribute fall back to a title keyword match.
+        qb.andWhere(
+          `(LOWER(COALESCE(l.attributes->>'gender', '')) = :genderFilter OR LOWER(COALESCE(l.attributes->>'gender', '')) = 'unisexe' OR ((l.attributes->>'gender' IS NULL OR l.attributes->>'gender' = '') AND LOWER(l.title) LIKE :genderTitleFilter))`,
+          {
+            genderFilter: gender,
+            genderTitleFilter: `%${escapeLike(gender)}%`,
+          },
+        );
+      }
+    }
+    if (filters?.size) {
+      const size = filters.size.trim().toUpperCase();
+      if (size) {
+        qb.andWhere(
+          `UPPER(COALESCE(l.attributes->>'size', '')) = :sizeFilter`,
+          { sizeFilter: size },
+        );
+      }
+    }
+    if (filters?.campusOnly) {
+      qb.andWhere(
+        `((l.attributes->>'campus' IS NOT NULL AND l.attributes->>'campus' <> '') OR (l.attributes->>'neighborhood' ~* :campusPattern))`,
+        {
+          campusPattern:
+            'ensam|umi|usmba|um5|uh2|uca|encg|ensa|fst|campus|fac',
+        },
+      );
+    }
+    if (filters?.recent24hOnly) {
+      const recentSince = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      qb.andWhere('l.createdAt >= :recentSince', { recentSince });
     }
 
     // Enforce user_blocks symmetrically when viewer is authenticated

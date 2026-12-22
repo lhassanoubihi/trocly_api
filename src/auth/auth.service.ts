@@ -276,7 +276,8 @@ export class AuthService implements OnModuleInit {
     cityId?: number;
   }) {
     const email = (data.email || '').trim().toLowerCase();
-    const password = (data.password || '').trim();
+    // Exact-password policy: passwords are never trimmed (leading/trailing spaces are significant).
+    const password = data.password || '';
     const displayName = (data.displayName || '').trim();
 
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -334,7 +335,7 @@ export class AuthService implements OnModuleInit {
    */
   async loginWithEmail(emailRaw: string, passwordRaw: string) {
     const email = (emailRaw || '').trim().toLowerCase();
-    const password = (passwordRaw || '').trim();
+    const password = passwordRaw || '';
 
     if (!email || !password) {
       throw new BadRequestException('E-mail et mot de passe requis.');
@@ -629,7 +630,7 @@ export class AuthService implements OnModuleInit {
   ): Promise<{ success: boolean; message: string; messageAr: string }> {
     const email = (emailRaw || '').trim().toLowerCase();
     const code = (codeRaw || '').trim();
-    const newPassword = (newPasswordRaw || '').trim();
+    const newPassword = newPasswordRaw || '';
 
     if (!email || !code) {
       throw new BadRequestException('E-mail et code de vérification requis.');
@@ -837,8 +838,8 @@ export class AuthService implements OnModuleInit {
     if (email && email.trim()) {
       userData.email = email.trim().toLowerCase();
     }
-    if (password && password.trim().length >= 6) {
-      userData.passwordHash = hashPassword(password.trim());
+    if (password && password.length >= 6) {
+      userData.passwordHash = hashPassword(password);
     }
 
     const newUser = await this.usersService.create(userData);
@@ -849,9 +850,25 @@ export class AuthService implements OnModuleInit {
     };
   }
 
+  /**
+   * Grace window (ms) during which a just-rotated refresh token may be
+   * presented again — e.g. when the client lost the rotation response or
+   * retried concurrently. The successor token is rotated in turn, so a
+   * replay issues at most one extra pair and never extends the original
+   * grace deadline. After the window, replay is rejected as before.
+   */
+  private static readonly REFRESH_GRACE_MS = 60_000;
+
   async generateTokens(
     user: User,
   ): Promise<{ accessToken: string; refreshToken: string }> {
+    const pair = await this.generateTokenPair(user);
+    return { accessToken: pair.accessToken, refreshToken: pair.refreshToken };
+  }
+
+  private async generateTokenPair(
+    user: User,
+  ): Promise<{ accessToken: string; refreshToken: string; refreshTokenId: string }> {
     const payload = {
       sub: user.id,
       role: user.role || 'user',
@@ -876,12 +893,27 @@ export class AuthService implements OnModuleInit {
       expiresAt,
     });
 
-    await this.refreshTokenRepo.save(rt);
+    const savedRt = await this.refreshTokenRepo.save(rt);
 
     return {
       accessToken,
       refreshToken: plainRefreshToken,
+      refreshTokenId: savedRt.id,
     };
+  }
+
+  private async rotateRefreshToken(
+    current: RefreshToken,
+    graceDeadline?: Date,
+  ): Promise<{ accessToken: string; refreshToken: string }> {
+    const pair = await this.generateTokenPair(current.user);
+    current.revokedAt = new Date();
+    current.graceUntil =
+      graceDeadline ??
+      new Date(Date.now() + AuthService.REFRESH_GRACE_MS);
+    current.replacedById = pair.refreshTokenId;
+    await this.refreshTokenRepo.save(current);
+    return { accessToken: pair.accessToken, refreshToken: pair.refreshToken };
   }
 
   async refresh(
@@ -898,7 +930,7 @@ export class AuthService implements OnModuleInit {
       relations: { user: { city: true } },
     });
 
-    if (!rt || rt.revokedAt || rt.expiresAt < new Date()) {
+    if (!rt) {
       throw new UnauthorizedException(
         'Invalid, expired, or revoked refresh token.',
       );
@@ -908,26 +940,84 @@ export class AuthService implements OnModuleInit {
       throw new ForbiddenException('Compte suspendu.');
     }
 
-    rt.revokedAt = new Date();
-    await this.refreshTokenRepo.save(rt);
+    const now = new Date();
 
-    const tokens = await this.generateTokens(rt.user);
-    return {
-      ...tokens,
-      user: sanitizeUser(rt.user),
-    };
+    // Normal rotation: the current token is presented.
+    if (!rt.revokedAt && rt.expiresAt >= now) {
+      const tokens = await this.rotateRefreshToken(rt);
+      return {
+        ...tokens,
+        user: sanitizeUser(rt.user),
+      };
+    }
+
+    // Grace replay: a just-rotated token presented again within its grace
+    // window (lost rotation response / concurrent retry). Follow the
+    // successor chain (bounded hops) to the currently-live token and rotate
+    // that, so the caller still ends up with a valid pair, without extending
+    // the original grace deadline.
+    if (
+      rt.revokedAt &&
+      rt.graceUntil &&
+      rt.graceUntil > now &&
+      rt.replacedById
+    ) {
+      let successor = await this.refreshTokenRepo.findOne({
+        where: { id: rt.replacedById },
+        relations: { user: { city: true } },
+      });
+      let hops = 0;
+      while (
+        successor?.revokedAt &&
+        successor.replacedById &&
+        hops < 5
+      ) {
+        successor = await this.refreshTokenRepo.findOne({
+          where: { id: successor.replacedById },
+          relations: { user: { city: true } },
+        });
+        hops++;
+      }
+      if (
+        successor &&
+        !successor.revokedAt &&
+        successor.expiresAt >= now &&
+        successor.user?.isActive !== false
+      ) {
+        const tokens = await this.rotateRefreshToken(successor, rt.graceUntil);
+        return {
+          ...tokens,
+          user: sanitizeUser(rt.user),
+        };
+      }
+    }
+
+    throw new UnauthorizedException(
+      'Invalid, expired, or revoked refresh token.',
+    );
   }
 
   async logout(refreshToken: string): Promise<{ message: string }> {
     const tokenHash = createHash('sha256').update(refreshToken).digest('hex');
 
-    const rt = await this.refreshTokenRepo.findOne({
+    let rt = await this.refreshTokenRepo.findOne({
       where: { tokenHash },
     });
 
-    if (rt && !rt.revokedAt) {
-      rt.revokedAt = new Date();
-      await this.refreshTokenRepo.save(rt);
+    // Revoke the presented token and, if it was already rotated, follow the
+    // successor chain (bounded hops) so a lost rotation response cannot
+    // leave a live successor behind after logout.
+    let hops = 0;
+    while (rt && hops < 5) {
+      if (!rt.revokedAt) {
+        rt.revokedAt = new Date();
+        await this.refreshTokenRepo.save(rt);
+      }
+      if (!rt.replacedById) break;
+      rt = await this.refreshTokenRepo.findOne({
+        where: { id: rt.replacedById },
+      });
+      hops++;
     }
 
     return { message: 'Logged out successfully.' };

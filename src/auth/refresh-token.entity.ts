@@ -19,6 +19,15 @@ export class RefreshToken {
   @Column({ name: 'revoked_at', type: 'timestamptz', nullable: true })
   revokedAt: Date;
 
+  // Grace-window rotation bookkeeping: when this token is rotated out, the
+  // row points at its successor until graceUntil; a replay of this token
+  // within the window rotates the successor instead of failing outright.
+  @Column({ name: 'replaced_by_id', type: 'uuid', nullable: true })
+  replacedById: string | null;
+
+  @Column({ name: 'grace_until', type: 'timestamptz', nullable: true })
+  graceUntil: Date | null;
+
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' })
   createdAt: Date;
 }
