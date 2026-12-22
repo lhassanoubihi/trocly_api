@@ -51,7 +51,9 @@ export class AdminService implements OnModuleInit {
 
   async loginAdmin(email: string, password: string) {
     const cleanEmail = (email || '').trim().toLowerCase();
-    const cleanPass = (password || '').trim();
+    // Exact-password policy: the supplied password is never trimmed.
+    // (The ADMIN_PASSWORD env var below is still trimmed as operator config.)
+    const cleanPass = password || '';
     if (!cleanEmail || !cleanPass) {
       throw new UnauthorizedException('Identifiants administrateur invalides');
     }
@@ -489,8 +491,8 @@ export class AdminService implements OnModuleInit {
       displayName,
       email,
       passwordHash:
-        data.password && data.password.trim().length >= 6
-          ? hashPassword(data.password.trim())
+        data.password && data.password.length >= 6
+          ? hashPassword(data.password)
           : null,
       whatsappNumber: phone,
       whatsappVerified: data.whatsappVerified !== false,
@@ -564,8 +566,8 @@ export class AdminService implements OnModuleInit {
       }
       user.whatsappNumber = phone;
     }
-    if (data.password && data.password.trim().length >= 6) {
-      user.passwordHash = hashPassword(data.password.trim());
+    if (data.password && data.password.length >= 6) {
+      user.passwordHash = hashPassword(data.password);
     }
     if (data.cityId !== undefined) {
       const city = await this.cityRepo.findOne({ where: { id: Number(data.cityId) } });
@@ -584,7 +586,7 @@ export class AdminService implements OnModuleInit {
     const saved = await this.userRepo.save(user);
     if (
       data.isActive === false ||
-      (data.password && data.password.trim().length >= 6)
+      (data.password && data.password.length >= 6)
     ) {
       await this.dataSource
         .query(

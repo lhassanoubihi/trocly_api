@@ -120,6 +120,12 @@ export class ListingsController {
   /**
    * A1 - Get listings (guest or authenticated)
    * GET /listings?cityId=1&category=Electronics&minValue=100&maxValue=5000&page=1&limit=20
+   * Optional attribute filters (JSONB attributes):
+   *   gender=femme|homme|enfant|unisexe (unisexe matches any gender filter;
+   *     listings without a gender attribute fall back to title keywords)
+   *   size=<EU size, e.g. M or 42> (case-insensitive)
+   *   campus=true (campus attribute set, or campus-like neighborhood)
+   *   recent24h=true (created within the last 24 hours)
    */
   @UseGuards(OptionalJwtAuthGuard)
   @Get()
@@ -131,6 +137,10 @@ export class ListingsController {
     @Query('minValue') minValue?: string,
     @Query('maxValue') maxValue?: string,
     @Query('search') search?: string,
+    @Query('gender') gender?: string,
+    @Query('size') size?: string,
+    @Query('campus') campus?: string,
+    @Query('recent24h') recent24h?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
@@ -147,6 +157,10 @@ export class ListingsController {
       minValue: parsedMin !== undefined && !Number.isNaN(parsedMin) ? parsedMin : undefined,
       maxValue: parsedMax !== undefined && !Number.isNaN(parsedMax) ? parsedMax : undefined,
       search,
+      gender: gender?.trim() ? gender.trim() : undefined,
+      size: size?.trim() ? size.trim() : undefined,
+      campusOnly: campus === 'true' || campus === '1',
+      recent24hOnly: recent24h === 'true' || recent24h === '1',
       status: ListingStatus.ACTIVE,
       viewerId: req?.user?.sub,
     };
